@@ -1,0 +1,6 @@
+{
+  "name": "CyberTab",
+  "description": "AI-Powered Scam Detection and Victim Support System for India's Digital Citizens.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
