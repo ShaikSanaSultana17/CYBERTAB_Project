@@ -9,6 +9,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
+const MODEL_CANDIDATES = Array.from(
+  new Set(
+    [
+      GEMINI_MODEL,
+      "gemini-3.1-flash-lite",
+      "gemini-2.5-flash",
+    ].filter((m): m is string => Boolean(m && m.trim()))
+  )
+);
 
 const ALLOWED_LANGUAGES: Record<string, string> = {
   en: "English",
@@ -45,39 +55,141 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-function formatApiError(err: unknown): { status: number; message: string } {
+function isModelNotFoundError(err: unknown): boolean {
+  const errObj = err as { status?: number; message?: string } | null;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    errObj?.status === 404 ||
+    msg.includes("NOT_FOUND") ||
+    msg.includes("is not found")
+  );
+}
+
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  params: {
+    contents: unknown;
+    config: Record<string, unknown>;
+  }
+) {
+  let lastError: unknown;
+
+  for (const model of MODEL_CANDIDATES) {
+    const supportsThinkingLevel =
+      model.startsWith("gemini-3") || model.startsWith("gemini-4");
+
+    const requestConfig = supportsThinkingLevel
+      ? { ...params.config, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+      : { ...params.config };
+
+    try {
+      return await ai.models.generateContent({
+        model,
+        contents: params.contents as never,
+        config: requestConfig as never,
+      });
+    } catch (err) {
+      lastError = err;
+      if (isModelNotFoundError(err)) {
+        console.warn(`[CyberTab] Model "${model}" unavailable (404), trying fallback.`);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError;
+}
+
+function parseModelJsonResponse(rawText: string | undefined): Record<string, unknown> | null {
+  if (!rawText) return null;
+  let cleaned = rawText.trim();
+  if (cleaned.startsWith("```")) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  }
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatApiError(err: unknown): { status: number; message: string; code?: string } {
+  const errObj = err as { status?: number; code?: string; message?: string } | null;
   const rawMessage = err instanceof Error ? err.message : String(err);
+  const httpStatus = typeof errObj?.status === "number" ? errObj.status : undefined;
+
+  console.error("[CyberTab AI Error]", {
+    status: httpStatus,
+    message: rawMessage.slice(0, 400),
+  });
 
   if (rawMessage === "GEMINI_API_KEY_MISSING") {
     return {
       status: 503,
+      code: "GEMINI_API_KEY_MISSING",
       message:
         "AI service is not configured yet. Please check your Gemini API key in Settings > Secrets.",
     };
   }
 
   if (
+    httpStatus === 403 ||
     rawMessage.includes("API_KEY_INVALID") ||
+    rawMessage.includes("API key not valid") ||
     rawMessage.includes("PERMISSION_DENIED") ||
     rawMessage.includes("403")
   ) {
     return {
       status: 502,
+      code: "API_KEY_INVALID",
       message:
         "The AI service could not verify the API key. Please check Settings > Secrets.",
     };
   }
 
-  if (rawMessage.includes("RESOURCE_EXHAUSTED") || rawMessage.includes("429")) {
+  if (
+    httpStatus === 404 ||
+    rawMessage.includes("NOT_FOUND") ||
+    rawMessage.includes("is not found")
+  ) {
+    return {
+      status: 502,
+      code: "MODEL_NOT_FOUND",
+      message:
+        "The configured AI model is unavailable right now. Please try again shortly.",
+    };
+  }
+
+  if (
+    httpStatus === 429 ||
+    rawMessage.includes("RESOURCE_EXHAUSTED") ||
+    rawMessage.includes("429")
+  ) {
     return {
       status: 429,
+      code: "RATE_LIMITED",
       message:
         "The AI service is temporarily busy. Please wait a few moments and try again.",
     };
   }
 
+  if (httpStatus === 400 || rawMessage.includes("INVALID_ARGUMENT")) {
+    return {
+      status: 400,
+      code: "INVALID_ARGUMENT",
+      message:
+        "The AI request could not be processed with the current parameters. Please try again.",
+    };
+  }
+
   return {
     status: 500,
+    code: "INTERNAL_ERROR",
     message:
       "We could not complete the AI request right now. Please try again in a moment.",
   };
@@ -185,12 +297,10 @@ STRICT RULES:
 5. Keep warningSigns to 2-5 concise, easy-to-read points and safetyRecommendations to 3-5 practical steps (such as calling 1930 or checking official bank apps if fraud is suspected).
 6. In disclaimerNote, clearly state in ${languageName} that AI analysis is for awareness and guidance only and cannot guarantee safety.`;
 
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+      const response = await generateWithFallback(ai, {
         contents: { parts },
         config: {
           systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -235,14 +345,16 @@ STRICT RULES:
         },
       });
 
-      const rawJson = (response.text ?? "").trim();
-      if (!rawJson) {
+      const parsed = parseModelJsonResponse(response.text);
+      if (!parsed) {
         throw new Error("Empty response from AI model.");
       }
 
-      const parsed = JSON.parse(rawJson);
       const allowedRisks = new Set(["High Risk", "Suspicious", "Low Risk"]);
-      const riskLevel = allowedRisks.has(parsed.riskLevel) ? parsed.riskLevel : "Suspicious";
+      const riskLevel =
+        typeof parsed.riskLevel === "string" && allowedRisks.has(parsed.riskLevel)
+          ? parsed.riskLevel
+          : "Suspicious";
 
       res.json({
         riskLevel,
@@ -326,12 +438,10 @@ GUIDELINES:
 5. Never promise or guarantee that any unknown website, caller, or message is 100% safe.
 6. Do not ask users to share sensitive personal passwords, full card numbers, or OTPs with you.`;
 
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+      const response = await generateWithFallback(ai, {
         contents: formattedContents,
         config: {
           systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
 
@@ -345,6 +455,31 @@ GUIDELINES:
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
+  });
+
+  // 404 handler for unknown /api routes
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "Endpoint not found." });
+  });
+
+  // Error-handling middleware for /api paths
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith("/api")) {
+      const errorObj = err as { type?: string; message?: string } | null;
+      if (errorObj?.type === "entity.too.large") {
+        res.status(413).json({ error: "Request payload is too large." });
+        return;
+      }
+      if (errorObj?.type === "entity.parse.failed") {
+        res.status(400).json({ error: "Invalid JSON in request body." });
+        return;
+      }
+      res.status(500).json({
+        error: "An unexpected error occurred while processing your request. Please try again.",
+      });
+      return;
+    }
+    next(err);
   });
 
   if (process.env.NODE_ENV !== "production") {

@@ -9,6 +9,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { LANGUAGES, TRANSLATIONS, type TranslationPack } from "../i18n/translations";
 import type { ChatMessage, LanguageCode } from "../types/cybertab";
+import { readApiResponse } from "../utils/apiClient";
 
 interface CyberSafetyChatbotProps {
   t: TranslationPack;
@@ -76,10 +77,10 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Unable to reach the Cyber Safety Assistant.");
-      }
+      const data = await readApiResponse<{ reply?: unknown }>(
+        response,
+        "Unable to reach the Cyber Safety Assistant. Please try again."
+      );
 
       const assistantMsg: ChatMessage = {
         id: `a-${Date.now()}`,

@@ -17,6 +17,7 @@ import type {
   RiskLevel,
   ScamAnalysisResult,
 } from "../types/cybertab";
+import { readApiResponse } from "../utils/apiClient";
 import { ComplaintGenerator } from "./ComplaintGenerator";
 
 interface ScamDetectorProps {
@@ -149,12 +150,10 @@ export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Unable to analyze the message right now.");
-      }
-
-      const analysis: ScamAnalysisResult = data;
+      const analysis = await readApiResponse<ScamAnalysisResult>(
+        response,
+        "Unable to analyze the message right now. Please try again in a moment."
+      );
       setResult(analysis);
       setEvidenceSnapshot({
         submittedText: trimmed,
