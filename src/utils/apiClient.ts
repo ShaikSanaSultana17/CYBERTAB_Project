@@ -1,3 +1,15 @@
+export class ApiResponseError extends Error {
+  status: number;
+  isJson: boolean;
+
+  constructor(message: string, status: number, isJson: boolean) {
+    super(message);
+    this.name = "ApiResponseError";
+    this.status = status;
+    this.isJson = isJson;
+  }
+}
+
 export async function readApiResponse<T>(
   response: Response,
   fallbackMessage: string
@@ -24,9 +36,13 @@ export async function readApiResponse<T>(
       typeof (parsed as { error?: unknown }).error === "string" &&
       (parsed as { error: string }).error.trim().length > 0
     ) {
-      throw new Error((parsed as { error: string }).error);
+      throw new ApiResponseError(
+        (parsed as { error: string }).error,
+        response.status,
+        true
+      );
     }
-    throw new Error(fallbackMessage);
+    throw new ApiResponseError(fallbackMessage, response.status, isJson);
   }
 
   if (
@@ -35,7 +51,7 @@ export async function readApiResponse<T>(
     typeof parsed !== "object" ||
     Array.isArray(parsed)
   ) {
-    throw new Error(fallbackMessage);
+    throw new ApiResponseError(fallbackMessage, response.status, isJson);
   }
 
   return parsed as T;

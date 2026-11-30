@@ -84,17 +84,46 @@ function isModelNotFoundError(err: unknown): boolean {
   );
 }
 
+const MODEL_ATTEMPT_TIMEOUT_MS = 14_000;
+
 function isRetryableBusyError(err: unknown): boolean {
-  const errObj = err as { status?: number; message?: string } | null;
+  const errObj = err as { status?: number; code?: string; message?: string } | null;
   const msg = err instanceof Error ? err.message : String(err);
   return (
     errObj?.status === 429 ||
+    errObj?.status === 500 ||
+    errObj?.status === 502 ||
     errObj?.status === 503 ||
+    errObj?.status === 504 ||
+    errObj?.code === "ETIMEDOUT" ||
+    errObj?.code === "ECONNRESET" ||
     msg.includes("RESOURCE_EXHAUSTED") ||
     msg.includes("UNAVAILABLE") ||
+    msg.includes("MODEL_ATTEMPT_TIMEOUT") ||
+    msg.includes("EMPTY_MODEL_RESPONSE") ||
+    msg.includes("INVALID_MODEL_JSON") ||
+    msg.includes("fetch failed") ||
     msg.includes("429") ||
     msg.includes("503")
   );
+}
+
+function callWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("MODEL_ATTEMPT_TIMEOUT"));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 async function generateWithFallback(
@@ -102,6 +131,7 @@ async function generateWithFallback(
   params: {
     contents: unknown;
     config: Record<string, unknown>;
+    validate?: (text: string | undefined) => boolean;
   }
 ) {
   let lastError: unknown;
@@ -109,7 +139,7 @@ async function generateWithFallback(
 
   for (let pass = 0; pass < maxPasses; pass++) {
     if (pass > 0) {
-      const backoffMs = Math.min(1200 * Math.pow(2, pass - 1), 4000) + Math.floor(Math.random() * 400);
+      const backoffMs = Math.min(800 * Math.pow(2, pass - 1), 3000) + Math.floor(Math.random() * 300);
       await sleep(backoffMs);
     }
 
@@ -129,11 +159,18 @@ async function generateWithFallback(
         : { ...params.config };
 
       try {
-        return await ai.models.generateContent({
-          model,
-          contents: params.contents as never,
-          config: requestConfig as never,
-        });
+        const result = await callWithTimeout(
+          ai.models.generateContent({
+            model,
+            contents: params.contents as never,
+            config: requestConfig as never,
+          }),
+          MODEL_ATTEMPT_TIMEOUT_MS
+        );
+        if (params.validate && !params.validate(result.text)) {
+          throw new Error("INVALID_MODEL_JSON");
+        }
+        return result;
       } catch (err) {
         lastError = err;
         if (isModelNotFoundError(err)) {
@@ -142,8 +179,8 @@ async function generateWithFallback(
           continue;
         }
         if (isRetryableBusyError(err)) {
-          console.warn(`[CyberTab] Model "${model}" busy (429/503), trying next model.`);
-          rateLimitedUntil.set(model, Date.now() + 20_000);
+          console.warn(`[CyberTab] Model "${model}" busy/timed out, trying next model.`);
+          rateLimitedUntil.set(model, Date.now() + 25_000);
           continue;
         }
         throw err;
@@ -425,15 +462,27 @@ function parseModelJsonResponse(rawText: string | undefined): Record<string, unk
   if (cleaned.startsWith("```")) {
     cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
   }
-  try {
-    const parsed = JSON.parse(cleaned);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+  const tryParseObject = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return null;
+    } catch {
+      return null;
     }
-    return null;
-  } catch {
-    return null;
+  };
+
+  const direct = tryParseObject(cleaned);
+  if (direct) return direct;
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return tryParseObject(cleaned.slice(firstBrace, lastBrace + 1));
   }
+  return null;
 }
 
 function formatApiError(err: unknown): { status: number; message: string; code?: string } {
@@ -562,7 +611,9 @@ async function startServer() {
           });
           return;
         }
-        const cleanedBase64 = body.image.base64.replace(/^data:image\/[a-z]+;base64,/, "");
+        const cleanedBase64 = body.image.base64
+          .replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "")
+          .replace(/\s+/g, "");
         if (!/^[A-Za-z0-9+/=]+$/.test(cleanedBase64)) {
           res.status(400).json({ error: "Invalid image encoding." });
           return;
@@ -615,8 +666,13 @@ STRICT RULES:
 5. Keep warningSigns to 2-5 concise, easy-to-read points and safetyRecommendations to 3-5 practical steps (such as calling 1930 or checking official bank apps if fraud is suspected).
 6. In disclaimerNote, clearly state in ${languageName} that AI analysis is for awareness and guidance only and cannot guarantee safety.`;
 
+      let parsedResult: Record<string, unknown> | null = null;
       const response = await generateWithFallback(ai, {
         contents: { parts },
+        validate: (text) => {
+          parsedResult = parseModelJsonResponse(text);
+          return parsedResult !== null;
+        },
         config: {
           systemInstruction,
           responseMimeType: "application/json",
@@ -663,7 +719,7 @@ STRICT RULES:
         },
       });
 
-      const parsed = parseModelJsonResponse(response.text);
+      const parsed = parsedResult ?? parseModelJsonResponse(response.text);
       if (!parsed) {
         throw new Error("Empty response from AI model.");
       }

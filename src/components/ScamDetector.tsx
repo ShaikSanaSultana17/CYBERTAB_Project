@@ -17,7 +17,7 @@ import type {
   RiskLevel,
   ScamAnalysisResult,
 } from "../types/cybertab";
-import { readApiResponse } from "../utils/apiClient";
+import { ApiResponseError, readApiResponse } from "../utils/apiClient";
 import { ComplaintGenerator } from "./ComplaintGenerator";
 
 interface ScamDetectorProps {
@@ -34,6 +34,57 @@ interface ImagePayload {
 
 const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
+const TARGET_COMPRESSED_BASE64_CHARS = 450_000;
+
+async function optimizeScreenshotDataUrl(
+  dataUrl: string,
+  originalMime: string
+): Promise<{ dataUrl: string; base64: string; mimeType: string }> {
+  const originalBase64 = dataUrl.split(",")[1] ?? "";
+  if (originalBase64.length <= TARGET_COMPRESSED_BASE64_CHARS) {
+    return { dataUrl, base64: originalBase64, mimeType: originalMime };
+  }
+
+  return await new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxSide = 1400;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve({ dataUrl, base64: originalBase64, mimeType: originalMime });
+          return;
+        }
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressedUrl = canvas.toDataURL("image/jpeg", 0.84);
+        const compressedBase64 = compressedUrl.split(",")[1] ?? "";
+        if (compressedBase64 && compressedBase64.length < originalBase64.length) {
+          resolve({
+            dataUrl: compressedUrl,
+            base64: compressedBase64,
+            mimeType: "image/jpeg",
+          });
+        } else {
+          resolve({ dataUrl, base64: originalBase64, mimeType: originalMime });
+        }
+      } catch {
+        resolve({ dataUrl, base64: originalBase64, mimeType: originalMime });
+      }
+    };
+    img.onerror = () => {
+      resolve({ dataUrl, base64: originalBase64, mimeType: originalMime });
+    };
+    img.src = dataUrl;
+  });
+}
 
 function getRiskVisuals(riskLevel: RiskLevel) {
   if (riskLevel === "High Risk") {
@@ -112,40 +163,95 @@ export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
     setShowComplaintForm(false);
     setIsAnalyzing(true);
 
+    const requestBody = JSON.stringify({
+      text: textValue,
+      image: imageValue
+        ? {
+            base64: imageValue.base64,
+            mimeType: imageValue.mimeType,
+          }
+        : null,
+      language: targetLanguage,
+    });
+
+    const maxClientAttempts = 2;
+
     try {
-      const response = await fetch("/api/analyze-scam", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          text: textValue,
-          image: imageValue
-            ? {
-                base64: imageValue.base64,
-                mimeType: imageValue.mimeType,
-              }
-            : null,
-          language: targetLanguage,
-        }),
-      });
+      for (let attempt = 0; attempt < maxClientAttempts; attempt++) {
+        if (controller.signal.aborted || abortControllerRef.current !== controller) {
+          return;
+        }
 
-      const analysis = await readApiResponse<ScamAnalysisResult>(
-        response,
-        "Unable to analyze the message right now. Please try again in a moment."
-      );
+        if (attempt > 0) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 900);
+            controller.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true }
+            );
+          });
+          if (controller.signal.aborted || abortControllerRef.current !== controller) {
+            return;
+          }
+        }
 
-      if (controller.signal.aborted || abortControllerRef.current !== controller) {
-        return;
+        try {
+          const response = await fetch("/api/analyze-scam", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: requestBody,
+          });
+
+          const analysis = await readApiResponse<ScamAnalysisResult>(
+            response,
+            "Unable to analyze the message right now. Please try again in a moment."
+          );
+
+          if (controller.signal.aborted || abortControllerRef.current !== controller) {
+            return;
+          }
+
+          setResult(analysis);
+          setEvidenceSnapshot({
+            submittedText: textValue,
+            imageFileName: imageValue?.fileName ?? null,
+            analyzedAt: formatLocalizedTimestamp(targetLanguage),
+            riskLevel: analysis.riskLevel,
+            scamCategory: analysis.scamCategory,
+          });
+          return;
+        } catch (attemptErr) {
+          if (
+            controller.signal.aborted ||
+            (attemptErr instanceof DOMException && attemptErr.name === "AbortError")
+          ) {
+            return;
+          }
+
+          const isLastAttempt = attempt === maxClientAttempts - 1;
+          const isTransientGateway =
+            attemptErr instanceof ApiResponseError
+              ? (!attemptErr.isJson && attemptErr.status !== 413) ||
+                attemptErr.status >= 500 ||
+                attemptErr.status === 429
+              : attemptErr instanceof TypeError;
+
+          if (!isLastAttempt && isTransientGateway) {
+            continue;
+          }
+
+          if (attemptErr instanceof ApiResponseError && attemptErr.status === 413) {
+            throw new Error(d.validationFileSize);
+          }
+
+          throw attemptErr;
+        }
       }
-
-      setResult(analysis);
-      setEvidenceSnapshot({
-        submittedText: textValue,
-        imageFileName: imageValue?.fileName ?? null,
-        analyzedAt: formatLocalizedTimestamp(targetLanguage),
-        riskLevel: analysis.riskLevel,
-        scamCategory: analysis.scamCategory,
-      });
     } catch (err) {
       if (
         controller.signal.aborted ||
@@ -218,17 +324,17 @@ export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
     }
 
     const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === "string" ? reader.result : "";
-      if (!dataUrl) {
+    reader.onload = async () => {
+      const rawDataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!rawDataUrl) {
         setError(d.validationFileType);
         return;
       }
-      const base64Part = dataUrl.split(",")[1] ?? "";
-      setImagePreviewUrl(dataUrl);
+      const optimized = await optimizeScreenshotDataUrl(rawDataUrl, file.type);
+      setImagePreviewUrl(optimized.dataUrl);
       setImagePayload({
-        base64: base64Part,
-        mimeType: file.type,
+        base64: optimized.base64,
+        mimeType: optimized.mimeType,
         fileName: file.name,
       });
     };
