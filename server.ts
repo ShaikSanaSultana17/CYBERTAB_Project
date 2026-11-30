@@ -947,9 +947,31 @@ YOUR AGENT WORKFLOW:
       if (!vitePromise) {
         vitePromise = import("vite").then(({ createServer }) =>
           createServer({
+            plugins: [
+              {
+                name: "cybertab-disable-hmr-websocket",
+                enforce: "post",
+                transform(code, id) {
+                  if (id.replace(/\\/g, "/").endsWith("/vite/dist/client/client.mjs")) {
+                    const patched = code
+                      .replace(
+                        "transport.connect(createHMRHandler(handleMessage));",
+                        "/* HMR WebSocket connection disabled */"
+                      )
+                      .replace(
+                        "setupForwardConsoleHandler(transport, forwardConsole);",
+                        "/* Forward console transport disabled */"
+                      );
+                    return { code: patched, map: null };
+                  }
+                },
+              },
+            ],
             server: {
               middlewareMode: true,
               hmr: false,
+              ws: false,
+              watch: null,
             },
             appType: "spa",
           })
