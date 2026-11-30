@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { TranslationPack } from "../i18n/translations";
 import type {
   EvidenceSnapshot,
@@ -24,6 +24,12 @@ interface ScamDetectorProps {
   t: TranslationPack;
   language: LanguageCode;
   isRtl: boolean;
+}
+
+interface ImagePayload {
+  base64: string;
+  mimeType: string;
+  fileName: string;
 }
 
 const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
@@ -51,17 +57,21 @@ function getRiskVisuals(riskLevel: RiskLevel) {
   };
 }
 
+function formatLocalizedTimestamp(lang: LanguageCode): string {
+  try {
+    return new Date().toLocaleString(lang === "en" ? "en-IN" : `${lang}-IN`);
+  } catch {
+    return new Date().toLocaleString("en-IN");
+  }
+}
+
 export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
   const d = t.detector;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [inputText, setInputText] = useState("");
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
-  const [imagePayload, setImagePayload] = useState<{
-    base64: string;
-    mimeType: string;
-    fileName: string;
-  } | null>(null);
+  const [imagePayload, setImagePayload] = useState<ImagePayload | null>(null);
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -70,6 +80,129 @@ export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
     null
   );
   const [showComplaintForm, setShowComplaintForm] = useState(false);
+
+  const prevLanguageRef = useRef<LanguageCode>(language);
+  const hasSubmittedRef = useRef<boolean>(false);
+  const lastSubmittedRef = useRef<{ text: string; image: ImagePayload | null } | null>(
+    null
+  );
+  const latestInputRef = useRef<{ text: string; image: ImagePayload | null }>({
+    text: "",
+    image: null,
+  });
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  latestInputRef.current = {
+    text: inputText.trim(),
+    image: imagePayload,
+  };
+
+  const runScamAnalysis = async (
+    textValue: string,
+    imageValue: ImagePayload | null,
+    targetLanguage: LanguageCode
+  ) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setError(null);
+    setResult(null);
+    setEvidenceSnapshot(null);
+    setShowComplaintForm(false);
+    setIsAnalyzing(true);
+
+    try {
+      const response = await fetch("/api/analyze-scam", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          text: textValue,
+          image: imageValue
+            ? {
+                base64: imageValue.base64,
+                mimeType: imageValue.mimeType,
+              }
+            : null,
+          language: targetLanguage,
+        }),
+      });
+
+      const analysis = await readApiResponse<ScamAnalysisResult>(
+        response,
+        "Unable to analyze the message right now. Please try again in a moment."
+      );
+
+      if (controller.signal.aborted || abortControllerRef.current !== controller) {
+        return;
+      }
+
+      setResult(analysis);
+      setEvidenceSnapshot({
+        submittedText: textValue,
+        imageFileName: imageValue?.fileName ?? null,
+        analyzedAt: formatLocalizedTimestamp(targetLanguage),
+        riskLevel: analysis.riskLevel,
+        scamCategory: analysis.scamCategory,
+      });
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      if (abortControllerRef.current !== controller) {
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Network error while checking the message. Please try again."
+      );
+    } finally {
+      if (abortControllerRef.current === controller) {
+        setIsAnalyzing(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevLanguageRef.current === language) {
+      return;
+    }
+    prevLanguageRef.current = language;
+
+    // Immediately clear stale output/errors so old-language results never linger
+    abortControllerRef.current?.abort();
+    setResult(null);
+    setEvidenceSnapshot(null);
+    setError(null);
+    setShowComplaintForm(false);
+
+    if (!hasSubmittedRef.current) {
+      setIsAnalyzing(false);
+      return;
+    }
+
+    const current = latestInputRef.current;
+    const toRun =
+      current.text || current.image ? current : lastSubmittedRef.current;
+
+    if (toRun && (toRun.text || toRun.image)) {
+      lastSubmittedRef.current = toRun;
+      void runScamAnalysis(toRun.text, toRun.image, language);
+    } else {
+      setIsAnalyzing(false);
+    }
+  }, [language]);
 
   const handleFileSelected = (file: File | undefined) => {
     if (!file) return;
@@ -111,6 +244,10 @@ export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
   };
 
   const handleClear = () => {
+    abortControllerRef.current?.abort();
+    hasSubmittedRef.current = false;
+    lastSubmittedRef.current = null;
+    setIsAnalyzing(false);
     setInputText("");
     handleRemoveImage();
     setError(null);
@@ -129,48 +266,9 @@ export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
       return;
     }
 
-    setIsAnalyzing(true);
-    setResult(null);
-    setEvidenceSnapshot(null);
-    setShowComplaintForm(false);
-
-    try {
-      const response = await fetch("/api/analyze-scam", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: trimmed,
-          image: imagePayload
-            ? {
-                base64: imagePayload.base64,
-                mimeType: imagePayload.mimeType,
-              }
-            : null,
-          language,
-        }),
-      });
-
-      const analysis = await readApiResponse<ScamAnalysisResult>(
-        response,
-        "Unable to analyze the message right now. Please try again in a moment."
-      );
-      setResult(analysis);
-      setEvidenceSnapshot({
-        submittedText: trimmed,
-        imageFileName: imagePayload?.fileName ?? null,
-        analyzedAt: new Date().toLocaleString("en-IN"),
-        riskLevel: analysis.riskLevel,
-        scamCategory: analysis.scamCategory,
-      });
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Network error while checking the message. Please try again."
-      );
-    } finally {
-      setIsAnalyzing(false);
-    }
+    hasSubmittedRef.current = true;
+    lastSubmittedRef.current = { text: trimmed, image: imagePayload };
+    await runScamAnalysis(trimmed, imagePayload, language);
   };
 
   const riskVisuals = result ? getRiskVisuals(result.riskLevel) : null;
@@ -222,9 +320,9 @@ export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
             <div className="mt-4">
               <p className="text-xs font-semibold text-slate-600">{d.sampleHeading}</p>
               <div className="mt-2 flex flex-wrap gap-2">
-                {d.samples.map((sample) => (
+                {d.samples.map((sample, idx) => (
                   <button
-                    key={sample.label}
+                    key={idx}
                     type="button"
                     onClick={() => {
                       setInputText(sample.text);
@@ -268,7 +366,7 @@ export function ScamDetector({ t, language, isRtl }: ScamDetectorProps) {
                 <div className="mt-3 flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-3">
                   <img
                     src={imagePreviewUrl}
-                    alt="Uploaded screenshot preview"
+                    alt={d.uploadLabel}
                     className="h-20 w-28 rounded-lg border border-slate-200 object-cover"
                   />
                   <div className="min-w-0 flex-1">

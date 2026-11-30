@@ -6,7 +6,7 @@ import {
   Info,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { TranslationPack } from "../i18n/translations";
 import type { ComplaintFormData, EvidenceSnapshot } from "../types/cybertab";
 import { generateComplaintPdf } from "../utils/pdfGenerator";
@@ -47,10 +47,25 @@ export function ComplaintGenerator({
     evidenceNotes: "",
   });
 
+  const selectedChannelIdxRef = useRef(0);
+
+  useEffect(() => {
+    const mapped = c.channels[selectedChannelIdxRef.current] ?? c.channels[0];
+    if (mapped) {
+      setForm((prev) => ({ ...prev, channel: mapped }));
+    }
+  }, [c]);
+
   const updateField = <K extends keyof ComplaintFormData>(
     key: K,
     value: ComplaintFormData[K]
   ) => {
+    if (key === "channel" && typeof value === "string") {
+      const idx = c.channels.indexOf(value);
+      if (idx >= 0) {
+        selectedChannelIdxRef.current = idx;
+      }
+    }
     setForm((prev) => ({ ...prev, [key]: value }));
     if (error) setError(null);
     if (successFile) setSuccessFile(null);
@@ -101,11 +116,12 @@ export function ComplaintGenerator({
           fieldTxnId: c.transactionId,
           fieldBank: c.bankOrWallet,
           fieldSuspect: c.suspectIdentifier,
-          fieldAnalyzedAt: "Analyzed On",
-          fieldRiskAssessment: "AI Risk Indicator",
-          fieldCategory: "Detected Pattern",
-          fieldSubmittedText: "Submitted Message / Link (Plain Text)",
-          fieldScreenshot: "Uploaded Screenshot File",
+          fieldAnalyzedAt: c.fieldAnalyzedAt,
+          fieldRiskAssessment: c.fieldRiskAssessment,
+          riskLevelLabel: t.detector.riskLabels[evidence.riskLevel],
+          fieldCategory: c.fieldCategory,
+          fieldSubmittedText: c.fieldSubmittedText,
+          fieldScreenshot: c.fieldScreenshot,
           fieldAdditionalEvidence: c.evidenceNotes,
           notProvided: c.notProvided,
           officialChannelNote: c.officialChannelNote,
@@ -471,10 +487,12 @@ export function ComplaintGenerator({
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
             <p className="font-semibold text-slate-900">{c.sectionEvidence}</p>
             <p className="mt-1">
-              {evidence.scamCategory} · {evidence.riskLevel} · {evidence.analyzedAt}
+              {evidence.scamCategory} · {t.detector.riskLabels[evidence.riskLevel]} · {evidence.analyzedAt}
             </p>
             {evidence.imageFileName && (
-              <p className="mt-1">Screenshot: {evidence.imageFileName}</p>
+              <p className="mt-1">
+                {c.fieldScreenshot}: {evidence.imageFileName}
+              </p>
             )}
           </div>
 
@@ -602,10 +620,12 @@ export function ComplaintGenerator({
                 <div className="mt-2.5 space-y-2 text-sm text-slate-700">
                   <p>
                     <span className="font-semibold text-slate-900">{evidence.scamCategory}</span> ·{" "}
-                    <span>{evidence.riskLevel}</span> · <span>{evidence.analyzedAt}</span>
+                    <span>{t.detector.riskLabels[evidence.riskLevel]}</span> · <span>{evidence.analyzedAt}</span>
                   </p>
                   {evidence.imageFileName && (
-                    <p>Screenshot attached during check: {evidence.imageFileName}</p>
+                    <p>
+                      {c.fieldScreenshot}: {evidence.imageFileName}
+                    </p>
                   )}
                   {evidence.submittedText && (
                     <p className="rounded-xl bg-slate-50 p-3 font-mono text-xs text-slate-800 break-words">

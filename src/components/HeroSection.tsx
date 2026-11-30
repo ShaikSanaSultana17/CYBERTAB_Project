@@ -28,7 +28,7 @@ export function HeroSection({ t, isRtl, onNavigate }: HeroSectionProps) {
             className="flex flex-col justify-center lg:col-span-6"
           >
             <p className="mb-3 text-sm font-semibold tracking-wide text-cyan-700">
-              CyberTab · India Digital Citizen Support
+              {t.hero.badge}
             </p>
 
             <h1 className="text-balance text-[clamp(2rem,3.8vw,3.35rem)] font-extrabold leading-[1.12] tracking-tight text-blue-950">

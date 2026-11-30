@@ -27,6 +27,7 @@ interface PdfLabels {
   fieldSuspect: string;
   fieldAnalyzedAt: string;
   fieldRiskAssessment: string;
+  riskLevelLabel?: string;
   fieldCategory: string;
   fieldSubmittedText: string;
   fieldScreenshot: string;
@@ -299,7 +300,7 @@ export function generateComplaintPdf(
 
   drawSectionHeader(labels.sectionEvidence);
   drawField(labels.fieldAnalyzedAt, evidence.analyzedAt);
-  drawField(labels.fieldRiskAssessment, evidence.riskLevel);
+  drawField(labels.fieldRiskAssessment, labels.riskLevelLabel ?? evidence.riskLevel);
   drawField(labels.fieldCategory, evidence.scamCategory);
   if (evidence.imageFileName) {
     drawField(labels.fieldScreenshot, evidence.imageFileName);

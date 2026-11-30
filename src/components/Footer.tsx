@@ -70,7 +70,7 @@ export function Footer({ t, isRtl }: FooterProps) {
 
           <div className="mt-6 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
             <p>{f.copyright}</p>
-            <p className="tabular-nums">Helpline 1930 · cybercrime.gov.in</p>
+            <p className="tabular-nums">{t.accessibility.helplineReminder}</p>
           </div>
         </div>
       </footer>

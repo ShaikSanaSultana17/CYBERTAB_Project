@@ -53,3 +53,19 @@ export interface ComplaintFormData {
   incidentDescription: string;
   evidenceNotes: string;
 }
+
+export interface AgentStep {
+  tool: string;
+  label: string;
+  summary: string;
+  meta?: {
+    host?: string;
+    count?: number;
+  };
+}
+
+export interface AgentResponse {
+  reply: string;
+  steps: AgentStep[];
+  urgencyLevel: "Immediate Action" | "Caution" | "Guidance";
+}

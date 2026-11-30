@@ -16,6 +16,20 @@ interface CyberSafetyChatbotProps {
   language: LanguageCode;
 }
 
+function formatChatTime(lang: LanguageCode): string {
+  try {
+    return new Date().toLocaleTimeString(lang === "en" ? "en-IN" : `${lang}-IN`, {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return new Date().toLocaleTimeString("en-IN", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+}
+
 export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
   const [chatLang, setChatLang] = useState<LanguageCode>(language);
 
@@ -35,6 +49,13 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
   const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
 
   const scrollBoxRef = useRef<HTMLDivElement | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const prevChatLangRef = useRef<LanguageCode>(chatLang);
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  const lastFailedQuestionRef = useRef<string | null>(lastFailedQuestion);
+
+  messagesRef.current = messages;
+  lastFailedQuestionRef.current = lastFailedQuestion;
 
   useEffect(() => {
     if (scrollBoxRef.current) {
@@ -42,9 +63,29 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
     }
   }, [messages, isLoading]);
 
-  const sendMessageText = async (questionText: string) => {
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const sendMessageText = async (
+    questionText: string,
+    options?: {
+      targetLang?: LanguageCode;
+      baseMessages?: ChatMessage[];
+      clearInput?: boolean;
+    }
+  ) => {
     const trimmed = questionText.trim();
-    if (!trimmed || isLoading) return;
+    if (!trimmed) return;
+
+    const targetLang = options?.targetLang ?? chatLang;
+    const baseMessages = options?.baseMessages ?? messagesRef.current;
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     setError(null);
     setLastFailedQuestion(null);
@@ -53,23 +94,23 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
       id: `u-${Date.now()}`,
       role: "user",
       content: trimmed,
-      timestamp: new Date().toLocaleTimeString("en-IN", {
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
+      timestamp: formatChatTime(targetLang),
     };
 
-    const nextMessages = [...messages, userMsg];
+    const nextMessages = [...baseMessages, userMsg];
     setMessages(nextMessages);
-    setInput("");
+    if (options?.clearInput !== false) {
+      setInput("");
+    }
     setIsLoading(true);
 
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
-          language: chatLang,
+          language: targetLang,
           messages: nextMessages.map((m) => ({
             role: m.role,
             content: m.content,
@@ -82,18 +123,28 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
         "Unable to reach the Cyber Safety Assistant. Please try again."
       );
 
+      if (controller.signal.aborted || abortControllerRef.current !== controller) {
+        return;
+      }
+
       const assistantMsg: ChatMessage = {
         id: `a-${Date.now()}`,
         role: "assistant",
         content: String(data.reply ?? ""),
-        timestamp: new Date().toLocaleTimeString("en-IN", {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
+        timestamp: formatChatTime(targetLang),
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      if (abortControllerRef.current !== controller) {
+        return;
+      }
       setError(
         err instanceof Error
           ? err.message
@@ -101,16 +152,49 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
       );
       setLastFailedQuestion(trimmed);
     } finally {
-      setIsLoading(false);
+      if (abortControllerRef.current === controller) {
+        setIsLoading(false);
+      }
     }
   };
 
+  useEffect(() => {
+    if (prevChatLangRef.current === chatLang) {
+      return;
+    }
+    prevChatLangRef.current = chatLang;
+
+    const lastUserMessage = [...messagesRef.current]
+      .reverse()
+      .find((msg) => msg.role === "user");
+    const questionToRerun = lastUserMessage?.content ?? lastFailedQuestionRef.current;
+
+    // Clear stale old-language conversation & cancel any in-flight request
+    abortControllerRef.current?.abort();
+    setMessages([]);
+    setError(null);
+    setLastFailedQuestion(null);
+
+    if (questionToRerun) {
+      void sendMessageText(questionToRerun, {
+        targetLang: chatLang,
+        baseMessages: [],
+        clearInput: false,
+      });
+    } else {
+      setIsLoading(false);
+    }
+  }, [chatLang]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLoading) return;
     void sendMessageText(input);
   };
 
   const handleResetChat = () => {
+    abortControllerRef.current?.abort();
+    setIsLoading(false);
     setMessages([]);
     setError(null);
     setLastFailedQuestion(null);
@@ -175,9 +259,9 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
                 {c.suggestedHeading}
               </h3>
               <div className="mt-4 flex flex-col gap-2.5">
-                {c.suggestedQuestions.map((q) => (
+                {c.suggestedQuestions.map((q, idx) => (
                   <button
-                    key={q}
+                    key={idx}
                     type="button"
                     disabled={isLoading}
                     onClick={() => void sendMessageText(q)}

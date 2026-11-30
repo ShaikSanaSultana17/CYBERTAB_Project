@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AccessibilityBar } from "./components/AccessibilityBar";
 import { AwarenessSection } from "./components/AwarenessSection";
+import { CyberSafetyAgent } from "./components/CyberSafetyAgent";
 import { CyberSafetyChatbot } from "./components/CyberSafetyChatbot";
 import { Footer } from "./components/Footer";
 import { HeroSection } from "./components/HeroSection";
@@ -19,7 +20,8 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.lang = language;
-  }, [language]);
+    document.documentElement.dir = isRtl ? "rtl" : "ltr";
+  }, [language, isRtl]);
 
   useEffect(() => {
     if (largeText) {
@@ -59,6 +61,8 @@ export default function App() {
         <HeroSection t={t} isRtl={isRtl} onNavigate={handleNavigate} />
 
         <ScamDetector t={t} language={language} isRtl={isRtl} />
+
+        <CyberSafetyAgent t={t} language={language} isRtl={isRtl} />
 
         <CyberSafetyChatbot t={t} language={language} />
 

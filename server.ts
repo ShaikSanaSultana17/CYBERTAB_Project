@@ -1,21 +1,33 @@
 import "dotenv/config";
 import express from "express";
-import fs from "fs";
+import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
-import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI, Type, ThinkingLevel, type FunctionDeclaration } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+function resolvePort(): number {
+  const envPort = Number(process.env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0) return envPort;
+  const portIdx = process.argv.indexOf("--port");
+  if (portIdx !== -1 && process.argv[portIdx + 1]) {
+    const argPort = Number(process.argv[portIdx + 1]);
+    if (Number.isInteger(argPort) && argPort > 0) return argPort;
+  }
+  return 3000;
+}
+
+const PORT = resolvePort();
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
 const MODEL_CANDIDATES = Array.from(
   new Set(
     [
       GEMINI_MODEL,
-      "gemini-3.1-flash-lite",
       "gemini-2.5-flash",
+      "gemini-3.1-flash-lite",
+      "gemini-2.5-flash-lite",
     ].filter((m): m is string => Boolean(m && m.trim()))
   )
 );
@@ -55,6 +67,13 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+const unavailableModels = new Set<string>();
+const rateLimitedUntil = new Map<string, number>();
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function isModelNotFoundError(err: unknown): boolean {
   const errObj = err as { status?: number; message?: string } | null;
   const msg = err instanceof Error ? err.message : String(err);
@@ -62,6 +81,19 @@ function isModelNotFoundError(err: unknown): boolean {
     errObj?.status === 404 ||
     msg.includes("NOT_FOUND") ||
     msg.includes("is not found")
+  );
+}
+
+function isRetryableBusyError(err: unknown): boolean {
+  const errObj = err as { status?: number; message?: string } | null;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    errObj?.status === 429 ||
+    errObj?.status === 503 ||
+    msg.includes("RESOURCE_EXHAUSTED") ||
+    msg.includes("UNAVAILABLE") ||
+    msg.includes("429") ||
+    msg.includes("503")
   );
 }
 
@@ -73,32 +105,318 @@ async function generateWithFallback(
   }
 ) {
   let lastError: unknown;
+  const maxPasses = 3;
 
-  for (const model of MODEL_CANDIDATES) {
-    const supportsThinkingLevel =
-      model.startsWith("gemini-3") || model.startsWith("gemini-4");
+  for (let pass = 0; pass < maxPasses; pass++) {
+    if (pass > 0) {
+      const backoffMs = Math.min(1200 * Math.pow(2, pass - 1), 4000) + Math.floor(Math.random() * 400);
+      await sleep(backoffMs);
+    }
 
-    const requestConfig = supportsThinkingLevel
-      ? { ...params.config, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-      : { ...params.config };
+    const now = Date.now();
+    const activeModels = MODEL_CANDIDATES.filter((m) => !unavailableModels.has(m));
+    const readyFirst = [
+      ...activeModels.filter((m) => (rateLimitedUntil.get(m) ?? 0) <= now),
+      ...activeModels.filter((m) => (rateLimitedUntil.get(m) ?? 0) > now),
+    ];
 
-    try {
-      return await ai.models.generateContent({
-        model,
-        contents: params.contents as never,
-        config: requestConfig as never,
-      });
-    } catch (err) {
-      lastError = err;
-      if (isModelNotFoundError(err)) {
-        console.warn(`[CyberTab] Model "${model}" unavailable (404), trying fallback.`);
-        continue;
+    for (const model of readyFirst) {
+      const supportsThinkingLevel =
+        model.startsWith("gemini-3") || model.startsWith("gemini-4");
+
+      const requestConfig = supportsThinkingLevel
+        ? { ...params.config, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+        : { ...params.config };
+
+      try {
+        return await ai.models.generateContent({
+          model,
+          contents: params.contents as never,
+          config: requestConfig as never,
+        });
+      } catch (err) {
+        lastError = err;
+        if (isModelNotFoundError(err)) {
+          console.warn(`[CyberTab] Model "${model}" unavailable (404), skipping.`);
+          unavailableModels.add(model);
+          continue;
+        }
+        if (isRetryableBusyError(err)) {
+          console.warn(`[CyberTab] Model "${model}" busy (429/503), trying next model.`);
+          rateLimitedUntil.set(model, Date.now() + 20_000);
+          continue;
+        }
+        throw err;
       }
-      throw err;
     }
   }
 
   throw lastError;
+}
+
+// CyberTab AI Agent Tool Declarations & Safe Local Executors
+const AGENT_TOOLS: FunctionDeclaration[] = [
+  {
+    name: "inspectUrlSafety",
+    description:
+      "Safely inspect a suspicious URL or domain string in memory (without opening or fetching it) to identify link shorteners, lookalike banking/government brands, IP-based links, or risky domain endings.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        urlOrDomain: {
+          type: Type.STRING,
+          description: "The URL or website address mentioned by the user.",
+        },
+      },
+      required: ["urlOrDomain"],
+    },
+  },
+  {
+    name: "checkScamPatternDatabase",
+    description:
+      "Match a user's incident text against common Indian cyber scam patterns (UPI PIN/QR traps, Digital Arrest/Police/CBI impersonation, fake KYC/electricity alerts, AnyDesk/TeamViewer remote access, or task/job deposit scams).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        text: {
+          type: Type.STRING,
+          description: "The incident description or suspicious message text.",
+        },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "getOfficialSupportChannels",
+    description:
+      "Retrieve verified Indian government cybercrime helplines, reporting portals, and bank escalation instructions.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        hasFinancialLoss: {
+          type: Type.BOOLEAN,
+          description: "True if money was deducted or transferred.",
+        },
+      },
+      required: ["hasFinancialLoss"],
+    },
+  },
+  {
+    name: "buildVictimActionChecklist",
+    description:
+      "Generate a prioritized, step-by-step protection checklist based on the exact risks the user encountered.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        moneyLost: { type: Type.BOOLEAN, description: "Whether money was lost." },
+        sharedOtpOrPin: { type: Type.BOOLEAN, description: "Whether an OTP, PIN, or CVV was shared." },
+        installedRemoteApp: {
+          type: Type.BOOLEAN,
+          description: "Whether a screen-sharing app like AnyDesk or TeamViewer was installed.",
+        },
+        clickedUnknownLink: { type: Type.BOOLEAN, description: "Whether a suspicious link was tapped." },
+      },
+      required: ["moneyLost", "sharedOtpOrPin", "installedRemoteApp", "clickedUnknownLink"],
+    },
+  },
+];
+
+function runInspectUrlSafety(urlOrDomain: string) {
+  const raw = (urlOrDomain || "").trim();
+  const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  const findings: string[] = [];
+  let host = raw.toLowerCase();
+
+  try {
+    const parsed = new URL(normalized);
+    host = parsed.hostname.toLowerCase();
+    if (raw.toLowerCase().startsWith("http://")) {
+      findings.push("Uses unencrypted http:// instead of secure https://.");
+    }
+  } catch {
+    findings.push("The link format looks unusual or malformed.");
+  }
+
+  const shorteners = ["bit.ly", "tinyurl.com", "cutt.ly", "rb.gy", "t.co", "is.gd", "shorturl.at"];
+  if (shorteners.some((s) => host === s || host.endsWith(`.${s}`))) {
+    findings.push(`Uses link shortener (${host}) which hides the real destination website.`);
+  }
+
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    findings.push("Uses a raw IP address instead of a real company or bank domain name.");
+  }
+
+  const riskyTlds = [".xyz", ".top", ".click", ".tk", ".buzz", ".monster", ".loan"];
+  if (riskyTlds.some((tld) => host.endsWith(tld))) {
+    findings.push("Uses an uncommon domain ending frequently seen in temporary scam pages.");
+  }
+
+  const indianBrands = ["sbi", "hdfc", "icici", "axis", "pnb", "yono", "paytm", "phonepe", "gpay", "kyc", "uidai", "aadhaar", "epfo", "incometax", "trai", "bescom", "electricity"];
+  const officialGov = host.endsWith(".gov.in") || host.endsWith(".nic.in");
+  const matchedBrand = indianBrands.find((b) => host.includes(b));
+  if (matchedBrand && !officialGov) {
+    findings.push(
+      `Contains keyword "${matchedBrand}" inside domain "${host}" — verify carefully because official government sites end in .gov.in or .nic.in.`
+    );
+  }
+
+  if (findings.length === 0) {
+    findings.push(
+      `No obvious shortener or IP trick spotted in "${host}", but never trust unfamiliar links without verifying on the official app.`
+    );
+  }
+
+  return {
+    inspectedHost: host,
+    openedExternally: false,
+    findings,
+  };
+}
+
+function runCheckScamPatternDatabase(text: string) {
+  const lower = (text || "").toLowerCase();
+  const matchedPatterns: Array<{ pattern: string; risk: string; explanation: string }> = [];
+
+  if (/(upi|pin|qr|collect|cashback|refund|gpay|phonepe|paytm)/i.test(lower)) {
+    matchedPatterns.push({
+      pattern: "UPI / QR Code Payment Trap",
+      risk: "High Risk",
+      explanation: "Scammers ask victims to scan a QR code or enter their UPI PIN pretending they are sending money, when entering a PIN always deducts money.",
+    });
+  }
+  if (/(digital arrest|\bcbi\b|\bpolice\b|\bncb\b|customs|\btrai\b|\bed\b|fedex|parcel|skype|video call|aadhaar.*crime|money laundering)/i.test(lower)) {
+    matchedPatterns.push({
+      pattern: "Impersonation / 'Digital Arrest' Threat",
+      risk: "High Risk",
+      explanation: "Indian Police, CBI, Customs, and TRAI never conduct 'Digital Arrests' on video calls or demand money transfers for verification.",
+    });
+  }
+  if (/(kyc|pan card|account.*block|suspend|disconnect|electricity|power.*cut|bill.*fail|2 hours|tonight)/i.test(lower)) {
+    matchedPatterns.push({
+      pattern: "Urgent KYC / Utility Disconnection Threat",
+      risk: "High Risk",
+      explanation: "Fake urgency messages threaten disconnection or account blocking tonight to pressure victims into clicking phishing links.",
+    });
+  }
+  if (/(anydesk|teamviewer|quicksupport|rustdesk|screen.?shar|remote)/i.test(lower)) {
+    matchedPatterns.push({
+      pattern: "Remote Screen-Sharing Trap",
+      risk: "High Risk",
+      explanation: "Screen-sharing apps let strangers view OTPs, banking passwords, and control your phone remotely.",
+    });
+  }
+  if (/(part.?time|work from home|youtube|telegram|like.*video|registration fee|deposit.*earn|task)/i.test(lower)) {
+    matchedPatterns.push({
+      pattern: "Fake Job / Prepaid Task Offer",
+      risk: "High Risk",
+      explanation: "Genuine employers never ask for upfront registration fees or deposits to unlock payouts.",
+    });
+  }
+
+  return {
+    matchesFound: matchedPatterns.length,
+    matchedPatterns,
+  };
+}
+
+function runGetOfficialSupportChannels(hasFinancialLoss: boolean) {
+  return {
+    helpline: "1930 (National Cybercrime Helpline — 24x7, toll-free across India)",
+    officialPortal: "https://cybercrime.gov.in (National Cyber Crime Reporting Portal)",
+    telecomFraudPortal: "https://sancharsaathi.gov.in (Chakshu — report scam calls/SMS)",
+    rbiPortal: "https://sachet.rbi.org.in (Report unauthorized financial schemes)",
+    goldenHourAdvice: hasFinancialLoss
+      ? "Call 1930 immediately within the first 1 to 2 hours and contact your bank to freeze your card/UPI/account. Keep UTR transaction numbers ready."
+      : "Even if no money was lost, report suspicious numbers/links on cybercrime.gov.in or Chakshu to protect others.",
+  };
+}
+
+function runBuildVictimActionChecklist(args: {
+  moneyLost?: boolean;
+  sharedOtpOrPin?: boolean;
+  installedRemoteApp?: boolean;
+  clickedUnknownLink?: boolean;
+}) {
+  const steps: string[] = [];
+  if (args.installedRemoteApp) {
+    steps.push("Turn off mobile data and Wi-Fi on your phone immediately, then uninstall AnyDesk / TeamViewer / QuickSupport.");
+  }
+  if (args.sharedOtpOrPin || args.moneyLost) {
+    steps.push("Call your bank's official customer care immediately to block your debit/credit card, UPI ID, and netbanking.");
+  }
+  if (args.moneyLost) {
+    steps.push("Call the National Cybercrime Helpline 1930 right away with your UPI Transaction ID (UTR), amount, and time.");
+    steps.push("File a written complaint on https://cybercrime.gov.in and download/save the acknowledgement number.");
+  }
+  if (args.clickedUnknownLink) {
+    steps.push("Do not enter any banking passwords or OTPs on the webpage; close the browser tab and clear browser history.");
+  }
+  steps.push("Take screenshots of messages, caller phone numbers, and transaction alerts, and inform a trusted family member.");
+  return { prioritizedChecklist: steps };
+}
+
+function executeAgentTool(
+  name: string,
+  args: Record<string, unknown>
+): {
+  label: string;
+  summary: string;
+  meta?: { host?: string; count?: number };
+  output: Record<string, unknown>;
+} {
+  switch (name) {
+    case "inspectUrlSafety": {
+      const target = String(args.urlOrDomain ?? "");
+      const output = runInspectUrlSafety(target);
+      return {
+        label: "Inspected Link Safely",
+        summary: `Checked "${output.inspectedHost}" in memory (link not opened): ${output.findings[0]}`,
+        meta: { host: output.inspectedHost },
+        output,
+      };
+    }
+    case "checkScamPatternDatabase": {
+      const output = runCheckScamPatternDatabase(String(args.text ?? ""));
+      const summary =
+        output.matchesFound > 0
+          ? `Matched ${output.matchesFound} known scam pattern(s): ${output.matchedPatterns.map((p) => p.pattern).join(", ")}.`
+          : "No exact keyword signature matched; evaluating context with AI reasoning.";
+      return {
+        label: "Checked Indian Scam Patterns",
+        summary,
+        meta: { count: output.matchesFound },
+        output,
+      };
+    }
+    case "getOfficialSupportChannels": {
+      const output = runGetOfficialSupportChannels(Boolean(args.hasFinancialLoss));
+      return {
+        label: "Verified Official Helplines",
+        summary: "Retrieved National Helpline 1930, cybercrime.gov.in, and bank freeze instructions.",
+        output,
+      };
+    }
+    case "buildVictimActionChecklist": {
+      const output = runBuildVictimActionChecklist({
+        moneyLost: Boolean(args.moneyLost),
+        sharedOtpOrPin: Boolean(args.sharedOtpOrPin),
+        installedRemoteApp: Boolean(args.installedRemoteApp),
+        clickedUnknownLink: Boolean(args.clickedUnknownLink),
+      });
+      return {
+        label: "Built Tailored Protection Checklist",
+        summary: `Prepared ${output.prioritizedChecklist.length} prioritized safety steps for this incident.`,
+        meta: { count: output.prioritizedChecklist.length },
+        output,
+      };
+    }
+    default:
+      return {
+        label: "Tool Check",
+        summary: "Checked safety guidance.",
+        output: { status: "unknown_tool" },
+      };
+  }
 }
 
 function parseModelJsonResponse(rawText: string | undefined): Record<string, unknown> | null {
@@ -429,7 +747,7 @@ STRICT RULES:
 GUIDELINES:
 1. Reply ENTIRELY in ${languageName}.
 2. Keep explanations calm, respectful, reassuring, and easy to understand. Avoid complicated technical words; if you mention something like UPI PIN, OTP, or phishing, explain it in one simple everyday sentence.
-3. Use short paragraphs or simple numbered steps so it is easy to read on a phone screen.
+3. Use short paragraphs or simple numbered steps in plain text (do NOT use markdown formatting like **, ###, or [text](url)) so it is easy to read on a phone screen.
 4. When a user says they have lost money, shared an OTP, or clicked a scam link, give immediate practical Indian emergency steps:
    - Call the National Cybercrime Helpline 1930 immediately.
    - Report at the official government portal cybercrime.gov.in.
@@ -451,6 +769,142 @@ GUIDELINES:
       }
 
       res.json({ reply });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.post("/api/agent", async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const langCode =
+        typeof body.language === "string" && body.language in ALLOWED_LANGUAGES
+          ? body.language
+          : "en";
+      const languageName = ALLOWED_LANGUAGES[langCode];
+
+      const situation = typeof body.situation === "string" ? body.situation.trim() : "";
+      if (!situation) {
+        res.status(400).json({ error: "Please describe what happened so the AI Agent can investigate." });
+        return;
+      }
+      if (situation.length > MAX_CHAT_MSG_LENGTH) {
+        res.status(400).json({
+          error: `Description is too long. Please keep it under ${MAX_CHAT_MSG_LENGTH} characters.`,
+        });
+        return;
+      }
+
+      const flags = typeof body.flags === "object" && body.flags !== null ? body.flags : {};
+      const moneyLost = Boolean(flags.moneyLost);
+      const sharedOtpOrPin = Boolean(flags.sharedOtpOrPin);
+      const installedRemoteApp = Boolean(flags.installedRemoteApp);
+      const clickedUnknownLink = Boolean(flags.clickedUnknownLink);
+
+      const ai = getGeminiClient();
+
+      const agentPrompt = `User situation:
+"""
+${situation}
+"""
+
+Reported incident flags:
+- Money already deducted/lost: ${moneyLost}
+- Shared OTP, UPI PIN, or card details: ${sharedOtpOrPin}
+- Installed remote screen-sharing app (AnyDesk/TeamViewer/etc.): ${installedRemoteApp}
+- Clicked an unknown link: ${clickedUnknownLink}`;
+
+      const systemInstruction = `You are the CyberTab AI Safety Investigation Agent helping Indian citizens (especially adults aged 50-60).
+
+YOUR AGENT WORKFLOW:
+1. First, use your tools to investigate:
+   - Always call checkScamPatternDatabase on the user's situation text.
+   - If any URL, website, or domain appears in the text, call inspectUrlSafety (never suggest opening the link).
+   - Call buildVictimActionChecklist with the reported flags (or inferred risks from the text).
+   - If money was lost, OTP was shared, or urgent reporting is needed, call getOfficialSupportChannels.
+2. After reviewing tool results, provide a calm, clear, beginner-friendly final response ENTIRELY in ${languageName}.
+3. Format the response in plain text with short headings and numbered steps (do NOT use markdown symbols like **, ###, or [text](url)). Never invent facts, and never claim any unknown link/message is 100% safe.`;
+
+      const contents: Array<Record<string, unknown>> = [
+        { role: "user", parts: [{ text: agentPrompt }] },
+      ];
+      const executedSteps: Array<{
+        tool: string;
+        label: string;
+        summary: string;
+        meta?: { host?: string; count?: number };
+      }> = [];
+
+      let finalReply = "";
+      const maxTurns = 5;
+
+      for (let turn = 0; turn < maxTurns; turn++) {
+        const isFinalTurn = turn === maxTurns - 1;
+        const response = await generateWithFallback(ai, {
+          contents,
+          config: isFinalTurn
+            ? { systemInstruction }
+            : {
+                systemInstruction,
+                tools: [{ functionDeclarations: AGENT_TOOLS }],
+              },
+        });
+
+        const functionCalls = response.functionCalls;
+        const modelContent = response.candidates?.[0]?.content;
+
+        if (!functionCalls || functionCalls.length === 0 || isFinalTurn) {
+          finalReply = (response.text ?? "").trim();
+          break;
+        }
+
+        if (modelContent) {
+          contents.push(modelContent as Record<string, unknown>);
+        }
+
+        const functionResponses: Array<Record<string, unknown>> = [];
+        for (const call of functionCalls) {
+          const toolName = call.name ?? "";
+          const toolArgs = (call.args ?? {}) as Record<string, unknown>;
+          const executed = executeAgentTool(toolName, toolArgs);
+          executedSteps.push({
+            tool: toolName,
+            label: executed.label,
+            summary: executed.summary,
+            ...(executed.meta ? { meta: executed.meta } : {}),
+          });
+          functionResponses.push({
+            functionResponse: {
+              id: call.id,
+              name: toolName,
+              response: executed.output,
+            },
+          });
+        }
+
+        contents.push({
+          role: "user",
+          parts: functionResponses,
+        });
+      }
+
+      if (!finalReply) {
+        throw new Error("Empty reply from AI agent.");
+      }
+
+      const urgencyLevel =
+        moneyLost || sharedOtpOrPin || installedRemoteApp
+          ? "Immediate Action"
+          : clickedUnknownLink || executedSteps.some((s) => s.tool === "checkScamPatternDatabase")
+          ? "Caution"
+          : "Guidance";
+
+      res.json({
+        reply: finalReply,
+        steps: executedSteps,
+        urgencyLevel,
+      });
     } catch (err) {
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
@@ -482,13 +936,41 @@ GUIDELINES:
     next(err);
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== "production") {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
+    let vitePromise: Promise<
+      Awaited<ReturnType<(typeof import("vite"))["createServer"]>>
+    > | null = null;
+
+    const getVite = () => {
+      if (!vitePromise) {
+        vitePromise = import("vite").then(({ createServer }) =>
+          createServer({
+            server: {
+              middlewareMode: true,
+              hmr: false,
+            },
+            appType: "spa",
+          })
+        );
+      }
+      return vitePromise;
+    };
+
+    // Warm up Vite in the background so port 3000 binds immediately without timing out
+    void getVite().catch((err) => {
+      console.error("Failed to initialize Vite dev middleware:", err);
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await getVite();
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.resolve(__dirname, "dist");
     app.use(express.static(distPath));
@@ -497,8 +979,12 @@ GUIDELINES:
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`CyberTab server running on http://localhost:${PORT}`);
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(PORT, "0.0.0.0", () => {
+      console.log(`CyberTab server running on http://localhost:${PORT}`);
+      resolve();
+    });
   });
 }
 

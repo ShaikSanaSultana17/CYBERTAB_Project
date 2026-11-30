@@ -68,6 +68,16 @@ export function Navbar({ t, onNavigate }: NavbarProps) {
             {t.nav.detector}
           </a>
           <a
+            href="#ai-agent"
+            onClick={(e) => {
+              e.preventDefault();
+              handleNavClick("ai-agent");
+            }}
+            className="focus-ring py-1 hover:text-blue-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+          >
+            {t.nav.agent}
+          </a>
+          <a
             href="#ai-assistant"
             onClick={(e) => {
               e.preventDefault();
@@ -130,6 +140,13 @@ export function Navbar({ t, onNavigate }: NavbarProps) {
               className="focus-ring min-h-[44px] w-full rounded-lg px-3 py-2 text-left text-base font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-900 cursor-pointer"
             >
               {t.nav.detector}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNavClick("ai-agent")}
+              className="focus-ring min-h-[44px] w-full rounded-lg px-3 py-2 text-left text-base font-medium text-slate-800 hover:bg-blue-50 hover:text-blue-900 cursor-pointer"
+            >
+              {t.nav.agent}
             </button>
             <button
               type="button"

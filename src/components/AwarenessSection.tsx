@@ -166,7 +166,7 @@ export function AwarenessSection({ t, isRtl }: AwarenessSectionProps) {
             </div>
 
             <div className="rounded-xl border border-cyan-400/40 bg-blue-900 px-5 py-3 text-center">
-              <p className="text-xs font-medium text-cyan-200">24x7 Helpline</p>
+              <p className="text-xs font-medium text-cyan-200">{a.helpline247}</p>
               <p className="font-mono text-2xl font-extrabold tabular-nums text-white">
                 1930
               </p>
