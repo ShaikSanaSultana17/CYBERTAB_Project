@@ -20,14 +20,15 @@ function resolvePort(): number {
 }
 
 const PORT = resolvePort();
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const MODEL_CANDIDATES = Array.from(
   new Set(
     [
       GEMINI_MODEL,
-      "gemini-2.5-flash",
+      "gemini-3.5-flash-lite",
       "gemini-3.1-flash-lite",
-      "gemini-2.5-flash-lite",
+      "gemini-3.8-flash",
+      "gemini-4-hydrogen",
     ].filter((m): m is string => Boolean(m && m.trim()))
   )
 );
@@ -60,6 +61,10 @@ function getGeminiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: MODEL_ATTEMPT_TIMEOUT_MS,
+      retryOptions: {
+        attempts: 1,
+      },
       headers: {
         "User-Agent": "aistudio-build",
       },
@@ -84,9 +89,10 @@ function isModelNotFoundError(err: unknown): boolean {
   );
 }
 
-const MODEL_ATTEMPT_TIMEOUT_MS = 10_000;
-const FALLBACK_TOTAL_BUDGET_MS = 24_000;
-const MODEL_COOLDOWN_MS = 60_000;
+const MODEL_ATTEMPT_TIMEOUT_MS = 12_000;
+const FALLBACK_TOTAL_BUDGET_MS = 45_000;
+const MODEL_COOLDOWN_TRANSIENT_MS = 45_000;
+const MODEL_COOLDOWN_QUOTA_MS = 90_000;
 
 function extractResponseText(response: {
   text?: string;
@@ -104,7 +110,7 @@ function extractResponseText(response: {
 }
 
 function isRetryableBusyError(err: unknown): boolean {
-  const errObj = err as { status?: number; code?: string; message?: string } | null;
+  const errObj = err as { status?: number; code?: string; name?: string; message?: string } | null;
   const msg = err instanceof Error ? err.message : String(err);
   return (
     errObj?.status === 429 ||
@@ -112,6 +118,7 @@ function isRetryableBusyError(err: unknown): boolean {
     errObj?.status === 502 ||
     errObj?.status === 503 ||
     errObj?.status === 504 ||
+    errObj?.name === "AbortError" ||
     errObj?.code === "ETIMEDOUT" ||
     errObj?.code === "ECONNRESET" ||
     msg.includes("RESOURCE_EXHAUSTED") ||
@@ -119,18 +126,24 @@ function isRetryableBusyError(err: unknown): boolean {
     msg.includes("MODEL_ATTEMPT_TIMEOUT") ||
     msg.includes("EMPTY_MODEL_RESPONSE") ||
     msg.includes("INVALID_MODEL_JSON") ||
+    msg.includes("aborted") ||
     msg.includes("fetch failed") ||
     msg.includes("429") ||
     msg.includes("503")
   );
 }
 
-function callWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function runWithAbortTimeout<T>(
+  task: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number
+): Promise<T> {
+  const controller = new AbortController();
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
+      controller.abort();
       reject(new Error("MODEL_ATTEMPT_TIMEOUT"));
     }, timeoutMs);
-    promise.then(
+    task(controller.signal).then(
       (val) => {
         clearTimeout(timer);
         resolve(val);
@@ -153,13 +166,14 @@ async function generateWithFallback(
   }
 ) {
   let lastError: unknown;
-  const maxPasses = 2;
+  const maxPasses = 3;
   const startedAt = Date.now();
 
   for (let pass = 0; pass < maxPasses; pass++) {
     if (pass > 0) {
       if (Date.now() - startedAt > FALLBACK_TOTAL_BUDGET_MS) break;
-      const backoffMs = 600 + Math.floor(Math.random() * 300);
+      const baseDelay = pass === 1 ? 1000 : 2200;
+      const backoffMs = baseDelay + Math.floor(Math.random() * 350);
       await sleep(backoffMs);
     }
 
@@ -167,46 +181,63 @@ async function generateWithFallback(
     const activeModels = MODEL_CANDIDATES.filter((m) => !unavailableModels.has(m));
     const readyFirst = [
       ...activeModels.filter((m) => (rateLimitedUntil.get(m) ?? 0) <= now),
-      ...activeModels.filter((m) => (rateLimitedUntil.get(m) ?? 0) > now),
+      ...activeModels
+        .filter((m) => (rateLimitedUntil.get(m) ?? 0) > now)
+        .sort((a, b) => (rateLimitedUntil.get(a) ?? 0) - (rateLimitedUntil.get(b) ?? 0)),
     ];
 
     for (const model of readyFirst) {
       if (Date.now() - startedAt > FALLBACK_TOTAL_BUDGET_MS) break;
 
-      const supportsThinkingLevel =
-        model.startsWith("gemini-3") || model.startsWith("gemini-4");
-
-      const requestConfig = supportsThinkingLevel
-        ? { ...params.config, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-        : { ...params.config };
+      const thinkingLevel = model.startsWith("gemini-4")
+        ? ThinkingLevel.LOW
+        : undefined;
 
       try {
-        const result = await callWithTimeout(
-          ai.models.generateContent({
+        const result = await runWithAbortTimeout((abortSignal) => {
+          const requestConfig = thinkingLevel
+            ? {
+                ...params.config,
+                abortSignal,
+                thinkingConfig: { thinkingLevel },
+              }
+            : {
+                ...params.config,
+                abortSignal,
+              };
+
+          return ai.models.generateContent({
             model,
             contents: params.contents as never,
             config: requestConfig as never,
-          }),
-          MODEL_ATTEMPT_TIMEOUT_MS
-        );
-        if (params.validate && !params.validate(result.text)) {
+          });
+        }, MODEL_ATTEMPT_TIMEOUT_MS);
+
+        if (params.validate && !params.validate(extractResponseText(result))) {
           throw new Error("INVALID_MODEL_JSON");
         }
         if (params.validateResponse && !params.validateResponse(result)) {
           throw new Error("EMPTY_MODEL_RESPONSE");
         }
+        rateLimitedUntil.delete(model);
         return result;
       } catch (err) {
         lastError = err;
+        const errObj = err as { status?: number; message?: string } | null;
+        const msg = err instanceof Error ? err.message : String(err);
         if (isModelNotFoundError(err)) {
-          console.warn(`[CyberTab] Model "${model}" unavailable (404), skipping.`);
           unavailableModels.add(model);
           continue;
         }
         if (isRetryableBusyError(err)) {
-          const reason = err instanceof Error ? err.message.slice(0, 80) : "busy";
-          console.warn(`[CyberTab] Model "${model}" failed (${reason}), trying next model.`);
-          rateLimitedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
+          const isQuota =
+            errObj?.status === 429 ||
+            msg.includes("RESOURCE_EXHAUSTED") ||
+            msg.includes("429");
+          rateLimitedUntil.set(
+            model,
+            Date.now() + (isQuota ? MODEL_COOLDOWN_QUOTA_MS : MODEL_COOLDOWN_TRANSIENT_MS)
+          );
           continue;
         }
         throw err;
@@ -516,10 +547,17 @@ function formatApiError(err: unknown): { status: number; message: string; code?:
   const rawMessage = err instanceof Error ? err.message : String(err);
   const httpStatus = typeof errObj?.status === "number" ? errObj.status : undefined;
 
-  console.error("[CyberTab AI Error]", {
-    status: httpStatus,
-    message: rawMessage.slice(0, 400),
-  });
+  if (isRetryableBusyError(err)) {
+    console.warn("[CyberTab AI Busy]", {
+      status: httpStatus ?? 503,
+      message: rawMessage.slice(0, 200),
+    });
+  } else {
+    console.error("[CyberTab AI Error]", {
+      status: httpStatus,
+      message: rawMessage.slice(0, 400),
+    });
+  }
 
   if (rawMessage === "GEMINI_API_KEY_MISSING") {
     return {
@@ -750,9 +788,9 @@ STRICT RULES:
         },
       });
 
-      const parsed = parsedResult ?? parseModelJsonResponse(response.text);
+      const parsed = parsedResult ?? parseModelJsonResponse(extractResponseText(response));
       if (!parsed) {
-        throw new Error("Empty response from AI model.");
+        throw new Error("INVALID_MODEL_JSON");
       }
 
       const allowedRisks = new Set(["High Risk", "Suspicious", "Low Risk"]);

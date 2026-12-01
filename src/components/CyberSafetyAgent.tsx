@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Compass,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Wrench,
@@ -196,10 +197,18 @@ export function CyberSafetyAgent({ t, language, isRtl }: CyberSafetyAgentProps) 
             errorFallbackRef.current
           );
 
+          if (!data || typeof data.reply !== "string" || !data.reply.trim()) {
+            throw new ApiResponseError(errorFallbackRef.current, 503, true);
+          }
+
           if (controller.signal.aborted || abortControllerRef.current !== controller) {
             return;
           }
-          setAgentResult(data);
+          setAgentResult({
+            ...data,
+            reply: data.reply.trim(),
+            steps: Array.isArray(data.steps) ? data.steps : [],
+          });
           return;
         } catch (attemptErr) {
           if (
@@ -420,9 +429,30 @@ export function CyberSafetyAgent({ t, language, isRtl }: CyberSafetyAgentProps) 
             {error && (
               <div
                 role="alert"
-                className="mt-5 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
+                className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-sm font-medium text-red-900"
               >
-                {error}
+                <span>{error}</span>
+                {situation.trim() && (
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => {
+                      const flags: AgentFlags = {
+                        moneyLost,
+                        sharedOtpOrPin,
+                        installedRemoteApp,
+                        clickedUnknownLink,
+                      };
+                      hasSubmittedRef.current = true;
+                      lastSubmittedRef.current = { situation: situation.trim(), flags };
+                      void runAgentAnalysis(situation.trim(), flags, language);
+                    }}
+                    className="focus-ring inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-60 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t.chatbot.errorRetry}</span>
+                  </button>
+                )}
               </div>
             )}
 
