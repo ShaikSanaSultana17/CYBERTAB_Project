@@ -84,7 +84,24 @@ function isModelNotFoundError(err: unknown): boolean {
   );
 }
 
-const MODEL_ATTEMPT_TIMEOUT_MS = 14_000;
+const MODEL_ATTEMPT_TIMEOUT_MS = 10_000;
+const FALLBACK_TOTAL_BUDGET_MS = 24_000;
+const MODEL_COOLDOWN_MS = 60_000;
+
+function extractResponseText(response: {
+  text?: string;
+  candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+}): string {
+  const direct = (response.text ?? "").trim();
+  if (direct) return direct;
+  const parts = response.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter((p) => !p.thought && typeof p.text === "string")
+    .map((p) => p.text ?? "")
+    .join("")
+    .trim();
+}
 
 function isRetryableBusyError(err: unknown): boolean {
   const errObj = err as { status?: number; code?: string; message?: string } | null;
@@ -132,14 +149,17 @@ async function generateWithFallback(
     contents: unknown;
     config: Record<string, unknown>;
     validate?: (text: string | undefined) => boolean;
+    validateResponse?: (response: Awaited<ReturnType<GoogleGenAI["models"]["generateContent"]>>) => boolean;
   }
 ) {
   let lastError: unknown;
-  const maxPasses = 3;
+  const maxPasses = 2;
+  const startedAt = Date.now();
 
   for (let pass = 0; pass < maxPasses; pass++) {
     if (pass > 0) {
-      const backoffMs = Math.min(800 * Math.pow(2, pass - 1), 3000) + Math.floor(Math.random() * 300);
+      if (Date.now() - startedAt > FALLBACK_TOTAL_BUDGET_MS) break;
+      const backoffMs = 600 + Math.floor(Math.random() * 300);
       await sleep(backoffMs);
     }
 
@@ -151,6 +171,8 @@ async function generateWithFallback(
     ];
 
     for (const model of readyFirst) {
+      if (Date.now() - startedAt > FALLBACK_TOTAL_BUDGET_MS) break;
+
       const supportsThinkingLevel =
         model.startsWith("gemini-3") || model.startsWith("gemini-4");
 
@@ -170,6 +192,9 @@ async function generateWithFallback(
         if (params.validate && !params.validate(result.text)) {
           throw new Error("INVALID_MODEL_JSON");
         }
+        if (params.validateResponse && !params.validateResponse(result)) {
+          throw new Error("EMPTY_MODEL_RESPONSE");
+        }
         return result;
       } catch (err) {
         lastError = err;
@@ -179,8 +204,9 @@ async function generateWithFallback(
           continue;
         }
         if (isRetryableBusyError(err)) {
-          console.warn(`[CyberTab] Model "${model}" busy/timed out, trying next model.`);
-          rateLimitedUntil.set(model, Date.now() + 25_000);
+          const reason = err instanceof Error ? err.message.slice(0, 80) : "busy";
+          console.warn(`[CyberTab] Model "${model}" failed (${reason}), trying next model.`);
+          rateLimitedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
           continue;
         }
         throw err;
@@ -188,7 +214,7 @@ async function generateWithFallback(
     }
   }
 
-  throw lastError;
+  throw lastError ?? new Error("MODEL_ATTEMPT_TIMEOUT");
 }
 
 // CyberTab AI Agent Tool Declarations & Safe Local Executors
@@ -534,11 +560,16 @@ function formatApiError(err: unknown): { status: number; message: string; code?:
 
   if (
     httpStatus === 429 ||
+    httpStatus === 503 ||
+    httpStatus === 504 ||
     rawMessage.includes("RESOURCE_EXHAUSTED") ||
+    rawMessage.includes("MODEL_ATTEMPT_TIMEOUT") ||
+    rawMessage.includes("EMPTY_MODEL_RESPONSE") ||
+    rawMessage.includes("INVALID_MODEL_JSON") ||
     rawMessage.includes("429")
   ) {
     return {
-      status: 429,
+      status: 503,
       code: "RATE_LIMITED",
       message:
         "The AI service is temporarily busy. Please wait a few moments and try again.",
@@ -814,14 +845,15 @@ GUIDELINES:
 
       const response = await generateWithFallback(ai, {
         contents: formattedContents,
+        validateResponse: (resObj) => extractResponseText(resObj).length > 0,
         config: {
           systemInstruction,
         },
       });
 
-      const reply = (response.text ?? "").trim();
+      const reply = extractResponseText(response);
       if (!reply) {
-        throw new Error("Empty reply from AI model.");
+        throw new Error("EMPTY_MODEL_RESPONSE");
       }
 
       res.json({ reply });
@@ -874,12 +906,12 @@ Reported incident flags:
       const systemInstruction = `You are the CyberTab AI Safety Investigation Agent helping Indian citizens (especially adults aged 50-60).
 
 YOUR AGENT WORKFLOW:
-1. First, use your tools to investigate:
+1. On your first step, call ALL relevant tools together in a single batch:
    - Always call checkScamPatternDatabase on the user's situation text.
    - If any URL, website, or domain appears in the text, call inspectUrlSafety (never suggest opening the link).
    - Call buildVictimActionChecklist with the reported flags (or inferred risks from the text).
    - If money was lost, OTP was shared, or urgent reporting is needed, call getOfficialSupportChannels.
-2. After reviewing tool results, provide a calm, clear, beginner-friendly final response ENTIRELY in ${languageName}.
+2. After receiving tool results, immediately provide a calm, clear, beginner-friendly final response ENTIRELY in ${languageName}.
 3. Format the response in plain text with short headings and numbered steps (do NOT use markdown symbols like **, ###, or [text](url)). Never invent facts, and never claim any unknown link/message is 100% safe.`;
 
       const contents: Array<Record<string, unknown>> = [
@@ -893,12 +925,21 @@ YOUR AGENT WORKFLOW:
       }> = [];
 
       let finalReply = "";
-      const maxTurns = 5;
+      const maxTurns = 3;
 
       for (let turn = 0; turn < maxTurns; turn++) {
-        const isFinalTurn = turn === maxTurns - 1;
+        const isFinalTurn = turn === maxTurns - 1 || (turn >= 1 && executedSteps.length > 0);
         const response = await generateWithFallback(ai, {
           contents,
+          validateResponse: (resObj) => {
+            if (isFinalTurn) {
+              return extractResponseText(resObj).length > 0;
+            }
+            return (
+              Boolean(resObj.functionCalls && resObj.functionCalls.length > 0) ||
+              extractResponseText(resObj).length > 0
+            );
+          },
           config: isFinalTurn
             ? { systemInstruction }
             : {
@@ -911,7 +952,7 @@ YOUR AGENT WORKFLOW:
         const modelContent = response.candidates?.[0]?.content;
 
         if (!functionCalls || functionCalls.length === 0 || isFinalTurn) {
-          finalReply = (response.text ?? "").trim();
+          finalReply = extractResponseText(response);
           break;
         }
 
@@ -946,7 +987,40 @@ YOUR AGENT WORKFLOW:
       }
 
       if (!finalReply) {
-        throw new Error("Empty reply from AI agent.");
+        throw new Error("EMPTY_MODEL_RESPONSE");
+      }
+
+      // Ensure deterministic safety checks run if the model answered directly on turn 0
+      if (executedSteps.length === 0) {
+        const patternCheck = executeAgentTool("checkScamPatternDatabase", { text: situation });
+        executedSteps.push({
+          tool: "checkScamPatternDatabase",
+          label: patternCheck.label,
+          summary: patternCheck.summary,
+          ...(patternCheck.meta ? { meta: patternCheck.meta } : {}),
+        });
+        const urlMatch = situation.match(/(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s]*)?/i);
+        if (urlMatch?.[0]) {
+          const urlCheck = executeAgentTool("inspectUrlSafety", { urlOrDomain: urlMatch[0] });
+          executedSteps.push({
+            tool: "inspectUrlSafety",
+            label: urlCheck.label,
+            summary: urlCheck.summary,
+            ...(urlCheck.meta ? { meta: urlCheck.meta } : {}),
+          });
+        }
+        const checklist = executeAgentTool("buildVictimActionChecklist", {
+          moneyLost,
+          sharedOtpOrPin,
+          installedRemoteApp,
+          clickedUnknownLink,
+        });
+        executedSteps.push({
+          tool: "buildVictimActionChecklist",
+          label: checklist.label,
+          summary: checklist.summary,
+          ...(checklist.meta ? { meta: checklist.meta } : {}),
+        });
       }
 
       const urgencyLevel =

@@ -11,7 +11,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { LANGUAGES, type TranslationPack } from "../i18n/translations";
 import type { AgentResponse, AgentStep, LanguageCode } from "../types/cybertab";
-import { readApiResponse } from "../utils/apiClient";
+import { ApiResponseError, readApiResponse } from "../utils/apiClient";
 
 interface CyberSafetyAgentProps {
   t: TranslationPack;
@@ -152,27 +152,75 @@ export function CyberSafetyAgent({ t, language, isRtl }: CyberSafetyAgentProps) 
     setAgentResult(null);
     setIsRunning(true);
 
+    const requestBody = JSON.stringify({
+      situation: promptText,
+      language: targetLanguage,
+      flags,
+    });
+
+    const maxClientAttempts = 2;
+
     try {
-      const response = await fetch("/api/agent", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          situation: promptText,
-          language: targetLanguage,
-          flags,
-        }),
-      });
+      for (let attempt = 0; attempt < maxClientAttempts; attempt++) {
+        if (controller.signal.aborted || abortControllerRef.current !== controller) {
+          return;
+        }
 
-      const data = await readApiResponse<AgentResponse>(
-        response,
-        errorFallbackRef.current
-      );
+        if (attempt > 0) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 800);
+            controller.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true }
+            );
+          });
+          if (controller.signal.aborted || abortControllerRef.current !== controller) {
+            return;
+          }
+        }
 
-      if (controller.signal.aborted || abortControllerRef.current !== controller) {
-        return;
+        try {
+          const response = await fetch("/api/agent", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: requestBody,
+          });
+
+          const data = await readApiResponse<AgentResponse>(
+            response,
+            errorFallbackRef.current
+          );
+
+          if (controller.signal.aborted || abortControllerRef.current !== controller) {
+            return;
+          }
+          setAgentResult(data);
+          return;
+        } catch (attemptErr) {
+          if (
+            controller.signal.aborted ||
+            (attemptErr instanceof DOMException && attemptErr.name === "AbortError")
+          ) {
+            return;
+          }
+
+          const isLastAttempt = attempt === maxClientAttempts - 1;
+          const isTransient =
+            attemptErr instanceof ApiResponseError
+              ? !attemptErr.isJson || attemptErr.status >= 500 || attemptErr.status === 429
+              : attemptErr instanceof TypeError;
+
+          if (!isLastAttempt && isTransient) {
+            continue;
+          }
+          throw attemptErr;
+        }
       }
-      setAgentResult(data);
     } catch (err) {
       if (
         controller.signal.aborted ||

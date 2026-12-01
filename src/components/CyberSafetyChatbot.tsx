@@ -9,7 +9,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { LANGUAGES, TRANSLATIONS, type TranslationPack } from "../i18n/translations";
 import type { ChatMessage, LanguageCode } from "../types/cybertab";
-import { readApiResponse } from "../utils/apiClient";
+import { ApiResponseError, readApiResponse } from "../utils/apiClient";
 
 interface CyberSafetyChatbotProps {
   t: TranslationPack;
@@ -81,7 +81,13 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
     if (!trimmed) return;
 
     const targetLang = options?.targetLang ?? chatLang;
-    const baseMessages = options?.baseMessages ?? messagesRef.current;
+    const rawBase = options?.baseMessages ?? messagesRef.current;
+    const lastBaseMsg = rawBase[rawBase.length - 1];
+    const shouldAppendUserMsg = !(
+      lastBaseMsg &&
+      lastBaseMsg.role === "user" &&
+      lastBaseMsg.content === trimmed
+    );
 
     abortControllerRef.current?.abort();
     const controller = new AbortController();
@@ -97,44 +103,102 @@ export function CyberSafetyChatbot({ t, language }: CyberSafetyChatbotProps) {
       timestamp: formatChatTime(targetLang),
     };
 
-    const nextMessages = [...baseMessages, userMsg];
+    const nextMessages = shouldAppendUserMsg ? [...rawBase, userMsg] : rawBase;
     setMessages(nextMessages);
     if (options?.clearInput !== false) {
       setInput("");
     }
     setIsLoading(true);
 
+    const requestBody = JSON.stringify({
+      language: targetLang,
+      messages: nextMessages.map((m) => ({
+        role: m.role,
+        content: m.content,
+      })),
+    });
+
+    const maxClientAttempts = 2;
+
     try {
-      const response = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({
-          language: targetLang,
-          messages: nextMessages.map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
-        }),
-      });
+      for (let attempt = 0; attempt < maxClientAttempts; attempt++) {
+        if (controller.signal.aborted || abortControllerRef.current !== controller) {
+          return;
+        }
 
-      const data = await readApiResponse<{ reply?: unknown }>(
-        response,
-        "Unable to reach the Cyber Safety Assistant. Please try again."
-      );
+        if (attempt > 0) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 800);
+            controller.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true }
+            );
+          });
+          if (controller.signal.aborted || abortControllerRef.current !== controller) {
+            return;
+          }
+        }
 
-      if (controller.signal.aborted || abortControllerRef.current !== controller) {
-        return;
+        try {
+          const response = await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: requestBody,
+          });
+
+          const data = await readApiResponse<{ reply?: unknown }>(
+            response,
+            "Unable to reach the Cyber Safety Assistant. Please try again."
+          );
+
+          const replyText =
+            typeof data.reply === "string" ? data.reply.trim() : String(data.reply ?? "").trim();
+          if (!replyText) {
+            throw new ApiResponseError(
+              "Unable to reach the Cyber Safety Assistant. Please try again.",
+              503,
+              true
+            );
+          }
+
+          if (controller.signal.aborted || abortControllerRef.current !== controller) {
+            return;
+          }
+
+          const assistantMsg: ChatMessage = {
+            id: `a-${Date.now()}`,
+            role: "assistant",
+            content: replyText,
+            timestamp: formatChatTime(targetLang),
+          };
+
+          setMessages((prev) => [...prev, assistantMsg]);
+          return;
+        } catch (attemptErr) {
+          if (
+            controller.signal.aborted ||
+            (attemptErr instanceof DOMException && attemptErr.name === "AbortError")
+          ) {
+            return;
+          }
+
+          const isLastAttempt = attempt === maxClientAttempts - 1;
+          const isTransient =
+            attemptErr instanceof ApiResponseError
+              ? !attemptErr.isJson || attemptErr.status >= 500 || attemptErr.status === 429
+              : attemptErr instanceof TypeError;
+
+          if (!isLastAttempt && isTransient) {
+            continue;
+          }
+          throw attemptErr;
+        }
       }
-
-      const assistantMsg: ChatMessage = {
-        id: `a-${Date.now()}`,
-        role: "assistant",
-        content: String(data.reply ?? ""),
-        timestamp: formatChatTime(targetLang),
-      };
-
-      setMessages((prev) => [...prev, assistantMsg]);
     } catch (err) {
       if (
         controller.signal.aborted ||
